@@ -12,6 +12,7 @@
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -21,14 +22,23 @@
 #include <linux/pci-epf-ccdmc.h>
 #include <linux/pci_regs.h>
 #include <linux/sizes.h>
+#include <linux/wait.h>
+#include <linux/workqueue.h>
 
 /* Fallback BAR0 size if not present in DTS */
 #define PCIE_DEVICE_DEFAULT_BAR0_SIZE	SZ_1M
 
+#define CCDMC_DMA_POLL_MS		1
 #define CCDMC_DMA_TIMEOUT_MS		5000
+
+/* Staging DRAM buffer offsets within pcie_ep_dma_memory */
+#define CCDMC_EP_RX_BUF_OFF		0
+#define CCDMC_EP_TX_BUF_OFF		CCDMC_DMA_MAX_MSG_SIZE
 
 #define ccdmc_reg_read(r)		le32_to_cpu(READ_ONCE(r))
 #define ccdmc_reg_write(r, v)		WRITE_ONCE(r, cpu_to_le32(v))
+
+static struct workqueue_struct *kccdmc_workqueue;
 
 struct pci_epf_ccdmc_dev {
 	struct pci_epf			*epf;
@@ -52,6 +62,20 @@ struct pci_epf_ccdmc_dev {
 	enum dma_status			transfer_status;
 	struct completion		transfer_complete;
 	bool				dma_supported;
+
+	/* Message path & flow control */
+	struct mutex			lock;
+	struct delayed_work		poll_work;
+	wait_queue_head_t		rx_wq;		/* Wait for incoming host data */
+	wait_queue_head_t		tx_wq;		/* Wait for host RX buffer to be posted */
+	size_t				rx_msg_len;	/* Length of unconsumed message */
+	bool				rx_msg_ready;	/* Message waiting for userspace */
+	bool				host_rx_posted;	/* Host posted an RX buffer */
+	u64				host_rx_addr;	/* Host RX buffer IOVA */
+	u32				host_rx_len;	/* Host RX buffer capacity */
+	bool				host_tx_posted;	/* Host posted a TX buffer */
+	u64				host_tx_addr;	/* Host TX buffer IOVA */
+	u32				host_tx_len;	/* Host TX buffer length */
 };
 
 static struct pci_epf_header default_header = {
@@ -331,6 +355,145 @@ static int pci_epf_ccdmc_dma_xfer(struct pci_epf_ccdmc_dev *priv, u64 host_addr,
 	return 0;
 }
 
+/*
+ * Push @len bytes from EP TX staging buffer to host posted RX buffer.
+ * Must be called with priv->lock held.
+ */
+static int pci_epf_ccdmc_send_msg_locked(struct pci_epf_ccdmc_dev *priv, size_t len)
+{
+	struct ccdmc_dma_regs *regs = priv->bar1_virt;
+	struct device *dev = &priv->epf->dev;
+	int ret;
+
+	if (!priv->host_rx_posted)
+		return -EAGAIN;
+
+	if (len == 0 || len > priv->host_rx_len || len > CCDMC_DMA_MAX_MSG_SIZE)
+		return -EINVAL;
+
+	ret = pci_epf_ccdmc_dma_xfer(priv, priv->host_rx_addr,
+				     priv->staging_phys + CCDMC_EP_TX_BUF_OFF,
+				     len, DMA_MEM_TO_DEV);
+
+	ccdmc_reg_write(regs->rx_xfer_len, ret ? 0 : len);
+	ccdmc_reg_write(regs->rx_result, ret ? -ret : 0);
+	/* Order result and xfer_len before updating state */
+	smp_wmb();
+	ccdmc_reg_write(regs->rx_state, ret ? CCDMC_DMA_BUF_ERROR : CCDMC_DMA_BUF_DONE);
+
+	priv->host_rx_posted = false;
+
+	if (ret)
+		dev_err(dev, "Failed to push message to host: %d\n", ret);
+
+	return ret ? ret : len;
+}
+
+static void pci_epf_ccdmc_process_buffers(struct pci_epf_ccdmc_dev *priv)
+{
+	struct ccdmc_dma_regs *regs = priv->bar1_virt;
+	struct device *dev = &priv->epf->dev;
+	u32 post, len, lo, hi;
+	u64 addr;
+	int ret;
+
+	if (!regs || !priv->dma_supported)
+		return;
+
+	mutex_lock(&priv->lock);
+
+	/* Check for Host -> EP transmission (host posted TX buffer) */
+	post = ccdmc_reg_read(regs->tx_post);
+	if (post == 1) {
+		lo = ccdmc_reg_read(regs->tx_addr_lo);
+		hi = ccdmc_reg_read(regs->tx_addr_hi);
+		len = ccdmc_reg_read(regs->tx_len);
+		addr = ((u64)hi << 32) | lo;
+
+		/* Acknowledge receipt of buffer descriptor */
+		ccdmc_reg_write(regs->tx_state, CCDMC_DMA_BUF_POSTED);
+		/* Order state update before clearing post flag */
+		smp_wmb();
+		ccdmc_reg_write(regs->tx_post, 0);
+
+		priv->host_tx_addr = addr;
+		priv->host_tx_len = len;
+		priv->host_tx_posted = true;
+	}
+
+	/* Auto-pull if host TX is posted and EP RX staging buffer is free */
+	if (priv->host_tx_posted && !priv->rx_msg_ready) {
+		len = priv->host_tx_len;
+		addr = priv->host_tx_addr;
+
+		if (len == 0 || len > CCDMC_DMA_MAX_MSG_SIZE) {
+			dev_err(dev, "Invalid host TX length: %u\n", len);
+			ccdmc_reg_write(regs->tx_xfer_len, 0);
+			ccdmc_reg_write(regs->tx_result, EINVAL);
+			/* Order result and xfer_len before updating state to ERROR */
+			smp_wmb();
+			ccdmc_reg_write(regs->tx_state, CCDMC_DMA_BUF_ERROR);
+			priv->host_tx_posted = false;
+		} else {
+			ret = pci_epf_ccdmc_dma_xfer(priv, addr,
+						     priv->staging_phys + CCDMC_EP_RX_BUF_OFF,
+						     len, DMA_DEV_TO_MEM);
+			if (ret) {
+				dev_err(dev, "Failed to pull host TX buffer: %d\n", ret);
+				ccdmc_reg_write(regs->tx_xfer_len, 0);
+				ccdmc_reg_write(regs->tx_result, -ret);
+				/* Order result and xfer_len before updating state to ERROR */
+				smp_wmb();
+				ccdmc_reg_write(regs->tx_state, CCDMC_DMA_BUF_ERROR);
+			} else {
+				ccdmc_reg_write(regs->tx_xfer_len, len);
+				ccdmc_reg_write(regs->tx_result, 0);
+				/* Order result and xfer_len before updating state to DONE */
+				smp_wmb();
+				ccdmc_reg_write(regs->tx_state, CCDMC_DMA_BUF_DONE);
+
+				priv->rx_msg_len = len;
+				priv->rx_msg_ready = true;
+				wake_up_interruptible(&priv->rx_wq);
+			}
+			priv->host_tx_posted = false;
+		}
+	}
+
+	/* Check for Host RX buffer (host posted buffer to receive EP data) */
+	post = ccdmc_reg_read(regs->rx_post);
+	if (post == 1) {
+		lo = ccdmc_reg_read(regs->rx_addr_lo);
+		hi = ccdmc_reg_read(regs->rx_addr_hi);
+		len = ccdmc_reg_read(regs->rx_len);
+		addr = ((u64)hi << 32) | lo;
+
+		/* Acknowledge receipt of buffer descriptor */
+		ccdmc_reg_write(regs->rx_state, CCDMC_DMA_BUF_POSTED);
+		/* Order state update before clearing post flag */
+		smp_wmb();
+		ccdmc_reg_write(regs->rx_post, 0);
+
+		priv->host_rx_addr = addr;
+		priv->host_rx_len = len;
+		priv->host_rx_posted = true;
+		wake_up_interruptible(&priv->tx_wq);
+	}
+
+	mutex_unlock(&priv->lock);
+}
+
+static void pci_epf_ccdmc_poll_handler(struct work_struct *work)
+{
+	struct pci_epf_ccdmc_dev *priv = container_of(work,
+			struct pci_epf_ccdmc_dev, poll_work.work);
+
+	pci_epf_ccdmc_process_buffers(priv);
+
+	queue_delayed_work(kccdmc_workqueue, &priv->poll_work,
+			   msecs_to_jiffies(CCDMC_DMA_POLL_MS));
+}
+
 static int pci_epf_ccdmc_epc_init(struct pci_epf *epf)
 {
 	struct pci_epf_ccdmc_dev *priv = epf_get_drvdata(epf);
@@ -359,6 +522,12 @@ static int pci_epf_ccdmc_epc_init(struct pci_epf *epf)
 		return ret;
 	}
 
+	mutex_lock(&priv->lock);
+	priv->rx_msg_ready = false;
+	priv->rx_msg_len = 0;
+	priv->host_rx_posted = false;
+	priv->host_tx_posted = false;
+
 	/* Initialize BAR1 control block */
 	if (regs) {
 		memset(regs, 0, sizeof(*regs));
@@ -373,6 +542,10 @@ static int pci_epf_ccdmc_epc_init(struct pci_epf *epf)
 		smp_wmb();
 		ccdmc_reg_write(regs->magic, CCDMC_DMA_MAGIC);
 	}
+	mutex_unlock(&priv->lock);
+
+	queue_delayed_work(kccdmc_workqueue, &priv->poll_work,
+			   msecs_to_jiffies(CCDMC_DMA_POLL_MS));
 
 	dev_info(dev, "PCIe BAR0 mapped to phys %pad (size 0x%zx)\n",
 		 &priv->bar0_phys, priv->bar0_size);
@@ -387,8 +560,19 @@ static void pci_epf_ccdmc_epc_deinit(struct pci_epf *epf)
 	struct ccdmc_dma_regs *regs = priv->bar1_virt;
 	struct pci_epc *epc = epf->epc;
 
+	cancel_delayed_work_sync(&priv->poll_work);
+
+	mutex_lock(&priv->lock);
 	if (regs)
 		ccdmc_reg_write(regs->magic, 0);
+
+	priv->rx_msg_ready = false;
+	priv->host_rx_posted = false;
+	priv->host_tx_posted = false;
+	mutex_unlock(&priv->lock);
+
+	wake_up_all(&priv->rx_wq);
+	wake_up_all(&priv->tx_wq);
 
 	pci_epc_clear_bar(epc, epf->func_no, epf->vfunc_no, &epf->bar[BAR_1]);
 	pci_epc_clear_bar(epc, epf->func_no, epf->vfunc_no, &epf->bar[BAR_0]);
@@ -504,7 +688,11 @@ static void pci_epf_ccdmc_unbind(struct pci_epf *epf)
 	struct pci_epf_ccdmc_dev *priv = epf_get_drvdata(epf);
 	struct pci_epc *epc = epf->epc;
 
+	cancel_delayed_work_sync(&priv->poll_work);
+
+	mutex_lock(&priv->lock);
 	pci_epf_ccdmc_clean_dma_chan(priv);
+	mutex_unlock(&priv->lock);
 
 	if (priv->staging_virt) {
 		memunmap(priv->staging_virt);
@@ -554,6 +742,10 @@ static int pci_epf_ccdmc_probe(struct pci_epf *epf,
 		return -ENOMEM;
 
 	priv->epf = epf;
+	mutex_init(&priv->lock);
+	init_waitqueue_head(&priv->rx_wq);
+	init_waitqueue_head(&priv->tx_wq);
+	INIT_DELAYED_WORK(&priv->poll_work, pci_epf_ccdmc_poll_handler);
 	init_completion(&priv->transfer_complete);
 	epf->header = &default_header;
 	epf->event_ops = &pci_epf_ccdmc_event_ops;
@@ -578,13 +770,25 @@ static struct pci_epf_driver pci_epf_ccdmc_driver = {
 
 static int __init pci_epf_ccdmc_init(void)
 {
-	return pci_epf_register_driver(&pci_epf_ccdmc_driver);
+	int ret;
+
+	kccdmc_workqueue = alloc_workqueue("kccdmc",
+					   WQ_MEM_RECLAIM | WQ_HIGHPRI, 0);
+	if (!kccdmc_workqueue)
+		return -ENOMEM;
+
+	ret = pci_epf_register_driver(&pci_epf_ccdmc_driver);
+	if (ret)
+		destroy_workqueue(kccdmc_workqueue);
+
+	return ret;
 }
 module_init(pci_epf_ccdmc_init);
 
 static void __exit pci_epf_ccdmc_exit(void)
 {
 	pci_epf_unregister_driver(&pci_epf_ccdmc_driver);
+	destroy_workqueue(kccdmc_workqueue);
 }
 module_exit(pci_epf_ccdmc_exit);
 
