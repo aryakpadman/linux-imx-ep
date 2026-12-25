@@ -8,11 +8,14 @@
 
 #include <linux/completion.h>
 #include <linux/dmaengine.h>
+#include <linux/fs.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
+#include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/poll.h>
 #include <linux/slab.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -22,6 +25,7 @@
 #include <linux/pci-epf-ccdmc.h>
 #include <linux/pci_regs.h>
 #include <linux/sizes.h>
+#include <linux/uaccess.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
@@ -76,6 +80,10 @@ struct pci_epf_ccdmc_dev {
 	bool				host_tx_posted;	/* Host posted a TX buffer */
 	u64				host_tx_addr;	/* Host TX buffer IOVA */
 	u32				host_tx_len;	/* Host TX buffer length */
+
+	/* Char device /dev/ccdmc-ep0 */
+	struct miscdevice		misc_dev;
+	unsigned long			opened;
 };
 
 static struct pci_epf_header default_header = {
@@ -494,6 +502,159 @@ static void pci_epf_ccdmc_poll_handler(struct work_struct *work)
 			   msecs_to_jiffies(CCDMC_DMA_POLL_MS));
 }
 
+static int pci_epf_ccdmc_cdev_open(struct inode *inode, struct file *file)
+{
+	struct pci_epf_ccdmc_dev *priv = container_of(file->private_data,
+						      struct pci_epf_ccdmc_dev,
+						      misc_dev);
+
+	if (test_and_set_bit(0, &priv->opened))
+		return -EBUSY;
+
+	file->private_data = priv;
+	return 0;
+}
+
+static int pci_epf_ccdmc_cdev_release(struct inode *inode, struct file *file)
+{
+	struct pci_epf_ccdmc_dev *priv = file->private_data;
+
+	clear_bit(0, &priv->opened);
+	return 0;
+}
+
+static ssize_t pci_epf_ccdmc_cdev_read(struct file *file, char __user *buf,
+				       size_t count, loff_t *ppos)
+{
+	struct pci_epf_ccdmc_dev *priv = file->private_data;
+	size_t len;
+	int ret;
+
+	if (count == 0)
+		return 0;
+
+	count = min_t(size_t, count, CCDMC_DMA_MAX_MSG_SIZE);
+
+	if (!priv->rx_msg_ready) {
+		if (file->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+
+		ret = wait_event_interruptible(priv->rx_wq,
+					       priv->rx_msg_ready ||
+					       !priv->dma_supported);
+		if (ret)
+			return ret;
+
+		if (!priv->dma_supported)
+			return -EIO;
+	}
+
+	mutex_lock(&priv->lock);
+	if (!priv->rx_msg_ready) {
+		mutex_unlock(&priv->lock);
+		return -EAGAIN;
+	}
+
+	len = min_t(size_t, count, priv->rx_msg_len);
+	dma_rmb();
+	if (copy_to_user(buf, priv->staging_virt + CCDMC_EP_RX_BUF_OFF, len)) {
+		mutex_unlock(&priv->lock);
+		return -EFAULT;
+	}
+
+	priv->rx_msg_ready = false;
+	priv->rx_msg_len = 0;
+	mutex_unlock(&priv->lock);
+
+	/* Check if another host TX buffer is waiting to be pulled */
+	pci_epf_ccdmc_process_buffers(priv);
+
+	return len;
+}
+
+static ssize_t pci_epf_ccdmc_cdev_write(struct file *file,
+					const char __user *buf,
+					size_t count, loff_t *ppos)
+{
+	struct pci_epf_ccdmc_dev *priv = file->private_data;
+	int ret;
+
+	if (count == 0 || count > CCDMC_DMA_MAX_MSG_SIZE)
+		return -EINVAL;
+
+	if (!priv->host_rx_posted) {
+		if (file->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+
+		ret = wait_event_interruptible(priv->tx_wq,
+					       priv->host_rx_posted ||
+					       !priv->dma_supported);
+		if (ret)
+			return ret;
+
+		if (!priv->dma_supported)
+			return -EIO;
+	}
+
+	mutex_lock(&priv->lock);
+	if (!priv->host_rx_posted) {
+		mutex_unlock(&priv->lock);
+		return -EAGAIN;
+	}
+
+	if (count > priv->host_rx_len) {
+		mutex_unlock(&priv->lock);
+		return -EMSGSIZE;
+	}
+
+	if (copy_from_user(priv->staging_virt + CCDMC_EP_TX_BUF_OFF, buf, count)) {
+		mutex_unlock(&priv->lock);
+		return -EFAULT;
+	}
+
+	/*
+	 * Flush stores from write-combining buffer to physical DRAM
+	 * before triggering the eDMA engine to read from staging memory.
+	 */
+	wmb();
+
+	ret = pci_epf_ccdmc_send_msg_locked(priv, count);
+	mutex_unlock(&priv->lock);
+
+	return ret < 0 ? ret : count;
+}
+
+static __poll_t pci_epf_ccdmc_cdev_poll(struct file *file,
+					struct poll_table_struct *wait)
+{
+	struct pci_epf_ccdmc_dev *priv = file->private_data;
+	__poll_t mask = 0;
+
+	poll_wait(file, &priv->rx_wq, wait);
+	poll_wait(file, &priv->tx_wq, wait);
+
+	mutex_lock(&priv->lock);
+	if (priv->rx_msg_ready)
+		mask |= EPOLLIN | EPOLLRDNORM;
+	if (priv->host_rx_posted)
+		mask |= EPOLLOUT | EPOLLWRNORM;
+	if (!priv->dma_supported)
+		mask |= EPOLLHUP | EPOLLERR;
+	mutex_unlock(&priv->lock);
+
+	return mask;
+}
+
+static const struct file_operations pci_epf_ccdmc_fops = {
+	.owner		= THIS_MODULE,
+	.open		= pci_epf_ccdmc_cdev_open,
+	.release	= pci_epf_ccdmc_cdev_release,
+	.read		= pci_epf_ccdmc_cdev_read,
+	.write		= pci_epf_ccdmc_cdev_write,
+	.poll		= pci_epf_ccdmc_cdev_poll,
+	.llseek		= noop_llseek,
+};
+
 static int pci_epf_ccdmc_epc_init(struct pci_epf *epf)
 {
 	struct pci_epf_ccdmc_dev *priv = epf_get_drvdata(epf);
@@ -661,14 +822,34 @@ static int pci_epf_ccdmc_bind(struct pci_epf *epf)
 	/* Initialize eDMA channels */
 	pci_epf_ccdmc_init_dma_chan(priv);
 
+	/* Register char device /dev/ccdmc-ep0 */
+	priv->misc_dev.minor = MISC_DYNAMIC_MINOR;
+	priv->misc_dev.name = "ccdmc-ep0";
+	priv->misc_dev.fops = &pci_epf_ccdmc_fops;
+	priv->misc_dev.parent = dev;
+	ret = misc_register(&priv->misc_dev);
+	if (ret) {
+		dev_err(dev, "Failed to register /dev/ccdmc-ep0 miscdevice: %d\n", ret);
+		goto clean_dma;
+	}
+
 	dev_info(dev, "BAR0 bound: phys=%pad, virt=%p, size=0x%zx\n",
 		 &priv->bar0_phys, priv->bar0_virt, priv->bar0_size);
 	dev_info(dev, "BAR1 bound: phys=%pad, virt=%p, size=0x%zx\n",
 		 &epf->bar[BAR_1].phys_addr, priv->bar1_virt,
 		 epf->bar[BAR_1].size);
+	dev_info(dev, "Registered /dev/ccdmc-ep0 char device\n");
 
 	return 0;
 
+clean_dma:
+	pci_epf_ccdmc_clean_dma_chan(priv);
+	if (priv->staging_virt) {
+		memunmap(priv->staging_virt);
+		priv->staging_virt = NULL;
+		priv->staging_phys = 0;
+		priv->staging_size = 0;
+	}
 free_bar0:
 	pci_epf_free_space(epf, priv->bar0_virt, BAR_0, PRIMARY_INTERFACE);
 	priv->bar0_virt = NULL;
@@ -687,6 +868,8 @@ static void pci_epf_ccdmc_unbind(struct pci_epf *epf)
 {
 	struct pci_epf_ccdmc_dev *priv = epf_get_drvdata(epf);
 	struct pci_epc *epc = epf->epc;
+
+	misc_deregister(&priv->misc_dev);
 
 	cancel_delayed_work_sync(&priv->poll_work);
 
